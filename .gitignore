@@ -1,0 +1,17 @@
+.venv/
+.vscode/
+__pycache__/
+*.pyc
+
+# generated artifacts / large experiment outputs
+data/
+logs/
+results/
+models/
+
+# local certs and keys
+*.key
+*.crt
+
+# notebook checkpoints
+.ipynb_checkpoints/

@@ -1,0 +1,1 @@
+source .venv/bin/activate ; streamlit run scripts/ipd_dashboard.py

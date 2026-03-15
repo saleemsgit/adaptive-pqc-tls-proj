@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PQC-TLS Dashboard</title>
+
+  <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 24px; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+    .card { border: 1px solid #ddd; border-radius: 10px; padding: 16px; }
+    h1 { margin: 0 0 16px; font-size: 22px; }
+    h2 { margin: 0 0 12px; font-size: 16px; }
+    .muted { color: #555; font-size: 13px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { border-bottom: 1px solid #eee; padding: 8px; text-align: left; }
+    th { background: #fafafa; }
+    .controls { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+    .pill { padding: 4px 8px; border: 1px solid #ddd; border-radius: 999px; font-size: 12px; }
+    .error { color: #b00020; }
+    canvas { max-height: 320px; }
+    code { background: #f6f6f6; padding: 2px 6px; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <h1>PQC-TLS Benchmark Dashboard</h1>
+  <p class="muted">
+    Upload <code>master_runs.csv</code> (TLS results) and <code>uc04_tls_vs_kem_join.csv</code> (joined with KEM cycles).
+    This dashboard is offline and does not need a backend.
+  </p>
+
+  <div class="card">
+    <div class="controls">
+      <label>
+        master_runs.csv:
+        <input id="masterFile" type="file" accept=".csv" />
+      </label>
+      <label>
+        uc04_tls_vs_kem_join.csv:
+        <input id="joinFile" type="file" accept=".csv" />
+      </label>
+      <span id="status" class="pill">Waiting for files</span>
+      <span id="err" class="error"></span>
+    </div>
+  </div>
+
+  <div class="row" style="margin-top: 20px;">
+    <div class="card">
+      <h2>Latency (mean ms) by group</h2>
+      <canvas id="latencyChart"></canvas>
+    </div>
+    <div class="card">
+      <h2>Bytes per handshake by group</h2>
+      <canvas id="bytesChart"></canvas>
+    </div>
+  </div>
+
+  <div class="row" style="margin-top: 20px;">
+    <div class="card">
+      <h2>CPU time by group (user + sys seconds)</h2>
+      <canvas id="cpuChart"></canvas>
+    </div>
+    <div class="card">
+      <h2>KEM cycles from join (encaps + decaps)</h2>
+      <canvas id="cyclesChart"></canvas>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top: 20px;">
+    <h2>Runs table (master_runs.csv)</h2>
+    <div class="muted">Shows the 7-config grid evidence you will talk through in IPD.</div>
+    <div style="overflow:auto; margin-top: 10px;">
+      <table id="runsTable">
+        <thead>
+          <tr>
+            <th>timestamp</th><th>mode</th><th>group</th><th>trials</th>
+            <th>lat_mean</th><th>lat_p95</th>
+            <th>bytes/hs</th><th>cpu_user</th><th>cpu_sys</th>
+            <th>pcap</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+<script>
+  let master = null;
+  let join = null;
+
+  let latencyChart, bytesChart, cpuChart, cyclesChart;
+
+  function setStatus(msg) {
+    document.getElementById('status').textContent = msg;
+  }
+  function setError(msg) {
+    document.getElementById('err').textContent = msg || '';
+  }
+
+  function parseCsvFile(file, cb) {
+    Papa.parse(file, {
+      header: true,
+      skipEmptyLines: true,
+      complete: (res) => cb(null, res.data),
+      error: (err) => cb(err)
+    });
+  }
+
+  function num(v) {
+    const x = Number(String(v ?? '').trim());
+    return Number.isFinite(x) ? x : null;
+  }
+
+  function destroyChart(ch) {
+    if (ch) ch.destroy();
+  }
+
+  function render() {
+    setError('');
+
+    if (!master) {
+      setStatus('Upload master_runs.csv');
+      return;
+    }
+    if (!join) {
+      setStatus('Upload uc04_tls_vs_kem_join.csv');
+      return;
+    }
+
+    // Basic validation
+    const requiredMaster = ['group','latency_mean_ms','bytes_per_handshake','cpu_user_s','cpu_sys_s','latency_p95_ms'];
+    for (const k of requiredMaster) {
+      if (!(k in master[0])) {
+        setError(`master_runs.csv missing column: ${k}`);
+        return;
+      }
+    }
+    const requiredJoin = ['group','encaps_plus_decaps_cycles'];
+    for (const k of requiredJoin) {
+      if (!(k in join[0])) {
+        setError(`uc04_tls_vs_kem_join.csv missing column: ${k}`);
+        return;
+      }
+    }
+
+    setStatus('Loaded 2 files');
+
+    // Sort rows by group for stable view
+    const m = [...master].sort((a,b) => String(a.group).localeCompare(String(b.group)));
+    const labels = m.map(r => r.group);
+
+    // Latency chart
+    destroyChart(latencyChart);
+    latencyChart = new Chart(document.getElementById('latencyChart'), {
+      type: 'bar',
+      data: {
+        labels,
+        datasets: [{
+          label: 'latency_mean_ms',
+          data: m.map(r => num(r.latency_mean_ms))
+        },{
+          label: 'latency_p95_ms',
+          data: m.map(r => num(r.latency_p95_ms))
+        }]
+      },
+      options: { responsive: true }
+    });
+
+    // Bytes chart
+    destroyChart(bytesChart);
+    bytesChart = new Chart(document.getElementById('bytesChart'), {
+      type: 'bar',
+      data: {
+        labels,
+        datasets: [{
+          label: 'bytes_per_handshake',
+          data: m.map(r => num(r.bytes_per_handshake))
+        }]
+      },
+      options: { responsive: true }
+    });
+
+    // CPU chart
+    destroyChart(cpuChart);
+    cpuChart = new Chart(document.getElementById('cpuChart'), {
+      type: 'bar',
+      data: {
+        labels,
+        datasets: [{
+          label: 'cpu_user_s',
+          data: m.map(r => num(r.cpu_user_s))
+        },{
+          label: 'cpu_sys_s',
+          data: m.map(r => num(r.cpu_sys_s))
+        }]
+      },
+      options: { responsive: true }
+    });
+
+    // Cycles chart (join file)
+    const j = [...join]
+      .filter(r => String(r.group || '').trim() !== 'x25519') // classical has no mapped cycles
+      .sort((a,b) => String(a.group).localeCompare(String(b.group)));
+
+    destroyChart(cyclesChart);
+    cyclesChart = new Chart(document.getElementById('cyclesChart'), {
+      type: 'bar',
+      data: {
+        labels: j.map(r => r.group),
+        datasets: [{
+          label: 'encaps_plus_decaps_cycles',
+          data: j.map(r => num(r.encaps_plus_decaps_cycles))
+        }]
+      },
+      options: { responsive: true }
+    });
+
+    // Table
+    const tbody = document.querySelector('#runsTable tbody');
+    tbody.innerHTML = '';
+    for (const r of m) {
+      const tr = document.createElement('tr');
+      const pcap = (r.pcap_file || '').toString();
+      const cells = [
+        r.timestamp, r.mode, r.group, r.trials,
+        r.latency_mean_ms, r.latency_p95_ms,
+        r.bytes_per_handshake, r.cpu_user_s, r.cpu_sys_s,
+        pcap ? pcap.split('/').slice(-1)[0] : ''
+      ];
+      for (const c of cells) {
+        const td = document.createElement('td');
+        td.textContent = c ?? '';
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+  }
+
+  document.getElementById('masterFile').addEventListener('change', (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    setStatus('Parsing master_runs.csv...');
+    parseCsvFile(f, (err, data) => {
+      if (err) { setError(String(err)); return; }
+      master = data;
+      render();
+    });
+  });
+
+  document.getElementById('joinFile').addEventListener('change', (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    setStatus('Parsing join csv...');
+    parseCsvFile(f, (err, data) => {
+      if (err) { setError(String(err)); return; }
+      join = data;
+      render();
+    });
+  });
+
+  render();
+</script>
+</body>
+</html>
