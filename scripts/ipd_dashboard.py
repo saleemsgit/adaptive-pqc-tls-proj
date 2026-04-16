@@ -10,11 +10,13 @@ from pathlib import Path, PureWindowsPath, PurePosixPath
 # Detect if running on Windows or WSL/Linux
 IS_WINDOWS = platform.system() == "Windows"
 
-if IS_WINDOWS:
-    # Running from PowerShell - use UNC path to WSL
-    RESULTS = Path(r"\\wsl.localhost\Ubuntu\home\saleem\pqc_bench\results")
-else:
-    # Running natively in WSL/Linux
+# Find project root dynamically (works regardless of where repo is cloned)
+SCRIPT_DIR = Path(__file__).resolve().parent  # scripts/ directory
+PROJECT_ROOT = SCRIPT_DIR.parent  # parent of scripts/ = project root
+RESULTS = PROJECT_ROOT / "results"
+
+# Fallback to home directory if results not found
+if not RESULTS.exists():
     RESULTS = Path.home() / "pqc_bench" / "results"
 
 MASTER = RESULTS / "master_runs.csv"
