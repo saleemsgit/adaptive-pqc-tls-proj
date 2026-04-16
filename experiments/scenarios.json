@@ -1,0 +1,97 @@
+{
+  "description": "Complete experimental configuration for PQC-TLS adaptive selector evaluation",
+  "version": "1.0",
+  "strategies": [
+    {
+      "name": "static_classical_x25519",
+      "description": "Always use classical x25519 (baseline speed)",
+      "force_candidate_id": "classical_x25519"
+    },
+    {
+      "name": "static_hybrid_l3",
+      "description": "Always use hybrid L3 (X25519MLKEM768)",
+      "force_candidate_id": "hybrid_X25519MLKEM768"
+    },
+    {
+      "name": "static_pqc_l3",
+      "description": "Always use pure PQC L3 (mlkem768)",
+      "force_candidate_id": "pqc_mlkem768"
+    },
+    {
+      "name": "adaptive",
+      "description": "Use adaptive selector (no forced candidate)",
+      "force_candidate_id": null
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "normal",
+      "description": "Clean network, no load",
+      "netem": null,
+      "cpu_load": null
+    },
+    {
+      "name": "high_rtt",
+      "description": "High latency (80ms added delay)",
+      "netem": {
+        "delay_ms": 80,
+        "jitter_ms": 0,
+        "loss_pct": 0
+      },
+      "cpu_load": null
+    },
+    {
+      "name": "high_jitter",
+      "description": "Variable latency (40ms ± 30ms)",
+      "netem": {
+        "delay_ms": 40,
+        "jitter_ms": 30,
+        "loss_pct": 0
+      },
+      "cpu_load": null
+    },
+    {
+      "name": "high_cpu",
+      "description": "System under CPU load (2 workers)",
+      "netem": null,
+      "cpu_load": {
+        "workers": 2,
+        "timeout_sec": null
+      }
+    },
+    {
+      "name": "packet_loss",
+      "description": "Lossy network (40ms delay + 2% loss)",
+      "netem": {
+        "delay_ms": 40,
+        "jitter_ms": 0,
+        "loss_pct": 2
+      },
+      "cpu_load": null
+    }
+  ],
+  "policies": [
+    "latency",
+    "balanced",
+    "security"
+  ],
+  "floors": [
+    "l1",
+    "l3",
+    "l5"
+  ],
+  "execution": {
+    "engine": "native",
+    "trials_per_condition": 100,
+    "ml_enabled": true,
+    "priors_enabled": true,
+    "timeout_per_trial_sec": 30,
+    "tls_port": 4433
+  },
+  "collection": {
+    "collect_pcap": false,
+    "collect_latency": true,
+    "collect_cpu": true,
+    "collect_negotiation": true
+  }
+}

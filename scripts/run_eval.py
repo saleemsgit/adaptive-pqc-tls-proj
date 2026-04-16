@@ -53,6 +53,7 @@ class EvalConfig:
     security_floors: list = field(default_factory=lambda: ["l1", "l3"])
     policies: list = field(default_factory=lambda: ["latency", "balanced", "security"])
     random_seed: int = 42
+    use_supercop_priors: bool = False
 
 @dataclass
 class RunResult:
@@ -72,6 +73,7 @@ class RunResult:
     success_count: int
     total_count: int
     ml_enabled: bool
+    selector_strategy: str
     fallback_used: bool
     decision_reason: str
 
@@ -145,7 +147,7 @@ def get_random_group(security_floor: str, seed: int) -> str:
     return kem
 
 
-def run_adaptive_selector(policy: str, security_floor: str, no_ml: bool) -> dict:
+def run_adaptive_selector(policy: str, security_floor: str, no_ml: bool, use_supercop_priors: bool) -> dict:
     """Run adaptive selector and get decision."""
     cmd = [
         sys.executable, str(SCRIPTS / "adaptive_select.py"),
@@ -155,6 +157,10 @@ def run_adaptive_selector(policy: str, security_floor: str, no_ml: bool) -> dict
     ]
     if no_ml:
         cmd.append("--no-ml")
+    if use_supercop_priors:
+        cmd.append("--use-supercop-priors")
+    else:
+        cmd.append("--no-supercop-priors")
     
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     
@@ -258,6 +264,7 @@ def run_single_evaluation(
     
     chosen_group = None
     ml_enabled = False
+    selector_strategy = "non_adaptive"
     fallback_used = False
     decision_reason = ""
     
@@ -284,22 +291,29 @@ def run_single_evaluation(
         decision_reason = "static: always p521_mlkem1024"
         
     elif method == "M4_adaptive_rule":
-        result = run_adaptive_selector(policy, security_floor, no_ml=True)
+        result = run_adaptive_selector(policy, security_floor, no_ml=True, use_supercop_priors=False)
         chosen_group = result.get("chosen_group")
         if not chosen_group:
             log_file.write(f"  ERROR: selector failed - {result.get('error', 'unknown')}\n")
             return None
         ml_enabled = False
+        selector_strategy = "rule_only"
         fallback_used = True
         decision_reason = result.get("reason", "rule-based")
         
     elif method == "M5_adaptive_ml":
-        result = run_adaptive_selector(policy, security_floor, no_ml=False)
+        result = run_adaptive_selector(
+            policy,
+            security_floor,
+            no_ml=False,
+            use_supercop_priors=config.use_supercop_priors,
+        )
         chosen_group = result.get("chosen_group")
         if not chosen_group:
             log_file.write(f"  ERROR: selector failed - {result.get('error', 'unknown')}\n")
             return None
         ml_enabled = result.get("ml_enabled", True)
+        selector_strategy = "ml_plus_supercop" if result.get("supercop_priors_enabled", False) else "ml_only"
         ml_details = result.get("ml_details", {})
         fallback_used = "fallback" in result.get("reason", "").lower()
         decision_reason = result.get("reason", "ML-assisted")
@@ -307,6 +321,7 @@ def run_single_evaluation(
     elif method == "M6_random_allowed":
         seed = config.random_seed + repetition
         chosen_group = get_random_group(security_floor, seed)
+        selector_strategy = "random"
         decision_reason = f"random (seed={seed})"
     
     else:
@@ -364,6 +379,7 @@ def run_single_evaluation(
         success_count=handshake_result["success_count"],
         total_count=handshake_result["total_count"],
         ml_enabled=ml_enabled,
+        selector_strategy=selector_strategy,
         fallback_used=fallback_used,
         decision_reason=decision_reason[:200],  # Truncate long reasons
     )
@@ -379,7 +395,7 @@ def write_results_csv(results: list[RunResult], output_path: Path) -> None:
         "timestamp", "scenario", "method", "security_floor", "policy", "repetition",
         "chosen_group", "chosen_mode", "latency_mean_ms", "latency_p50_ms", "latency_p95_ms",
         "bytes_estimate", "success_count", "total_count", "ml_enabled", "fallback_used",
-        "decision_reason"
+        "selector_strategy", "decision_reason"
     ]
     
     with output_path.open("w", newline="") as f:
@@ -402,6 +418,7 @@ def write_results_csv(results: list[RunResult], output_path: Path) -> None:
                 "success_count": r.success_count,
                 "total_count": r.total_count,
                 "ml_enabled": r.ml_enabled,
+                "selector_strategy": r.selector_strategy,
                 "fallback_used": r.fallback_used,
                 "decision_reason": r.decision_reason,
             })
@@ -419,6 +436,8 @@ def main():
     parser.add_argument("--policies", nargs="+", default=["latency", "balanced", "security"])
     parser.add_argument("--reps", type=int, default=3)
     parser.add_argument("--handshakes", type=int, default=100)
+    parser.add_argument("--use-supercop-priors", action="store_true",
+                        help="For M5_adaptive_ml, enable SUPERCOP compute priors (ml_plus_supercop strategy)")
     parser.add_argument("--output", type=Path, default=RESULTS_EVAL / "raw_eval_results.csv")
     args = parser.parse_args()
     
@@ -431,6 +450,7 @@ def main():
         methods=args.methods,
         security_floors=args.floors,
         policies=args.policies,
+        use_supercop_priors=args.use_supercop_priors,
     )
     
     log_path = RESULTS_EVAL / "eval_log.txt"
@@ -468,6 +488,7 @@ def main():
     print(f"Security floors: {config.security_floors}")
     print(f"Policies: {config.policies}")
     print(f"Repetitions: {config.repetitions}")
+    print(f"Adaptive ML strategy: {'ml_plus_supercop' if config.use_supercop_priors else 'ml_only'}")
     print()
     
     with log_path.open("w") as log_file:

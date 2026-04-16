@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+from functools import lru_cache
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -24,6 +25,37 @@ from joblib import load
 HOME = Path.home()
 MASTER = HOME / "pqc_bench" / "results" / "master_runs.csv"
 COST_MODELS_PATH = HOME / "pqc_bench" / "models" / "cost_models.joblib"
+DEFAULT_POLICY_CONFIG_PATH = HOME / "pqc_bench" / "config" / "selector_policy.json"
+DEFAULT_SUPERCOP_PRIORS_PATH = HOME / "pqc_bench" / "data" / "supercop_priors.json"
+
+DEFAULT_POLICY_CONFIG = {
+    "policies": {
+        "latency": {
+            "w_duration": 0.60,
+            "w_bytes": 0.40,
+            "w_compute": 0.25,
+            "w_security": 0.00,
+        },
+        "balanced": {
+            "w_duration": 0.40,
+            "w_bytes": 0.30,
+            "w_compute": 1.20,
+            "w_security": 2.00,
+        },
+        "security": {
+            "w_duration": 0.20,
+            "w_bytes": 0.10,
+            "w_compute": 0.40,
+            "w_security": 5.00,
+        },
+    },
+    "compute": {
+        "baseline_kem": "mlkem768",
+        "default_multiplier": 1.0,
+        "load_scale": 0.25,
+        "load_cap": 8.0,
+    },
+}
 
 GROUPS = {
     "classical": "x25519",
@@ -53,6 +85,87 @@ def load_cost_models():
     except Exception as e:
         print(f"Warning: Failed to load cost models: {e}", file=sys.stderr)
         return None
+
+
+def deep_merge_dict(base: dict, override: dict) -> dict:
+    out = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge_dict(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_policy_config(config_path: Path) -> dict:
+    """Load selector policy config JSON. Falls back to defaults if missing/invalid."""
+    cfg = dict(DEFAULT_POLICY_CONFIG)
+    if not config_path.exists():
+        return cfg
+
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("policy config root must be a JSON object")
+        return deep_merge_dict(cfg, raw)
+    except Exception as e:
+        print(f"Warning: Failed to load policy config at {config_path}: {e}", file=sys.stderr)
+        return cfg
+
+
+@lru_cache(maxsize=8)
+def load_supercop_priors_cached(path_str: str) -> dict:
+    """Load SUPERCOP prior multipliers once and cache by path."""
+    p = Path(path_str).expanduser()
+    if not p.exists():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        return raw
+    except Exception as e:
+        print(f"Warning: Failed to load SUPERCOP priors from {p}: {e}", file=sys.stderr)
+        return {}
+
+
+def get_policy_weights(policy: str, policy_cfg: dict, overrides: dict | None = None) -> dict[str, float]:
+    """Resolve per-policy weights with optional CLI overrides."""
+    policy_table = policy_cfg.get("policies", {}) if isinstance(policy_cfg, dict) else {}
+    base = policy_table.get(policy, {})
+
+    # Backward-compatible fallback if config is absent/malformed.
+    if not base:
+        if policy == "latency":
+            base = {"w_duration": 0.60, "w_bytes": 0.40, "w_compute": 0.25, "w_security": 0.00}
+        elif policy == "security":
+            base = {"w_duration": 0.20, "w_bytes": 0.10, "w_compute": 0.40, "w_security": 5.00}
+        else:
+            base = {"w_duration": 0.40, "w_bytes": 0.30, "w_compute": 1.20, "w_security": 2.00}
+
+    resolved = {
+        "w_duration": float(base.get("w_duration", 0.0)),
+        "w_bytes": float(base.get("w_bytes", 0.0)),
+        "w_compute": float(base.get("w_compute", 0.0)),
+        "w_security": float(base.get("w_security", 0.0)),
+    }
+
+    if overrides:
+        for k, v in overrides.items():
+            if v is not None and k in resolved:
+                resolved[k] = float(v)
+
+    return resolved
+
+
+def get_compute_params(policy_cfg: dict) -> dict:
+    c = policy_cfg.get("compute", {}) if isinstance(policy_cfg, dict) else {}
+    return {
+        "baseline_kem": str(c.get("baseline_kem", "mlkem768")),
+        "default_multiplier": float(c.get("default_multiplier", 1.0)),
+        "load_scale": float(c.get("load_scale", 0.25)),
+        "load_cap": float(c.get("load_cap", 8.0)),
+    }
 
 def get_allowed_kems(security_mode: str) -> list[str]:
     """Get KEMs allowed by security floor. This is the hard constraint."""
@@ -144,8 +257,15 @@ KEM_SECURITY_LEVEL = {
     "mlkem1024": 4,   # NIST Level 5
 }
 
-def score_predictions(predictions: dict[str, dict], policy: str, 
-                      rtt_ms: float | None = None) -> tuple[dict[str, float], dict[str, dict]]:
+def score_predictions(
+    predictions: dict[str, dict],
+    policy: str,
+    load1: float,
+    policy_cfg: dict,
+    supercop_priors: dict,
+    use_supercop_priors: bool,
+    weight_overrides: dict | None = None,
+) -> tuple[dict[str, float], dict[str, dict]]:
     """
     Score each KEM based on ML predictions and policy. Lower score = better.
     
@@ -157,8 +277,20 @@ def score_predictions(predictions: dict[str, dict], policy: str,
     
     Returns: (scores_dict, breakdown_dict)
     """
-    scores = {}
-    breakdown = {}
+    scores: dict[str, float] = {}
+    breakdown: dict[str, dict] = {}
+
+    weights = get_policy_weights(policy, policy_cfg, overrides=weight_overrides)
+    compute_params = get_compute_params(policy_cfg)
+    compute_priors = supercop_priors.get("kems", {}) if isinstance(supercop_priors, dict) else {}
+
+    load_scale = compute_params["load_scale"]
+    load_cap = compute_params["load_cap"]
+    load_factor = 1.0 + load_scale * min(max(load1, 0.0), load_cap)
+
+    # If priors are disabled or missing, force compute term to zero for full backward compatibility.
+    priors_available = bool(compute_priors) and use_supercop_priors
+    w_compute_effective = weights["w_compute"] * load_factor if priors_available else 0.0
     
     for kem, pred in predictions.items():
         duration_ms = pred["duration_ms"]  # ML-predicted handshake duration
@@ -171,20 +303,20 @@ def score_predictions(predictions: dict[str, dict], policy: str,
         # Bytes: typical range ~8000-12000 -> divide by 5000
         bytes_cost = bytes_total / 5000.0
         
-        if policy == "latency":
-            # Minimize latency: primarily use predicted duration
-            w_duration, w_bytes, w_security = 0.6, 0.4, 0.0
-        elif policy == "security":
-            # Prefer security: penalty for weaker security dominates
-            w_duration, w_bytes, w_security = 0.2, 0.1, 5.0
-        else:  # balanced
-            # Trade off latency/cost and security
-            w_duration, w_bytes, w_security = 0.4, 0.3, 2.0
+        # SUPERCOP-derived compute cost multiplier (normalized, e.g. mlkem768=1.0)
+        p = compute_priors.get(kem, {}) if isinstance(compute_priors, dict) else {}
+        compute_multiplier = float(p.get("cycles_multiplier_q50", compute_params["default_multiplier"]))
+        compute_cost = max(0.01, compute_multiplier)
         
         # Security penalty: (4 - level) so mlkem1024=0, mlkem768=1, mlkem512=2, x25519=3
-        security_penalty = w_security * (4 - sec_level)
+        security_penalty = weights["w_security"] * (4 - sec_level)
         
-        total_score = w_duration * duration_cost + w_bytes * bytes_cost + security_penalty
+        total_score = (
+            weights["w_duration"] * duration_cost
+            + weights["w_bytes"] * bytes_cost
+            + w_compute_effective * compute_cost
+            + security_penalty
+        )
         
         scores[kem] = round(total_score, 4)
         breakdown[kem] = {
@@ -192,15 +324,33 @@ def score_predictions(predictions: dict[str, dict], policy: str,
             "duration_cost": round(duration_cost, 4),
             "bytes": round(bytes_total, 0),
             "bytes_cost": round(bytes_cost, 4),
+            "compute_multiplier_q50": round(compute_multiplier, 4),
+            "compute_cost": round(compute_cost, 4),
             "security_level": sec_level,
             "security_penalty": round(security_penalty, 4),
-            "weights": f"duration={w_duration}, bytes={w_bytes}, security={w_security}",
+            "weights": {
+                "w_duration": round(weights["w_duration"], 4),
+                "w_bytes": round(weights["w_bytes"], 4),
+                "w_compute_base": round(weights["w_compute"], 4),
+                "w_compute_effective": round(w_compute_effective, 4),
+                "w_security": round(weights["w_security"], 4),
+                "load_factor": round(load_factor, 4),
+                "priors_enabled": priors_available,
+            },
             "total_score": round(total_score, 4),
         }
     
     return scores, breakdown
 
-def select_best_kem_ml(model_bundle, signals, allowed_kems: list[str]) -> tuple[str | None, dict]:
+def select_best_kem_ml(
+    model_bundle,
+    signals,
+    allowed_kems: list[str],
+    policy_cfg: dict,
+    supercop_priors: dict,
+    use_supercop_priors: bool,
+    weight_overrides: dict | None = None,
+) -> tuple[str | None, dict]:
     """
     Use ML to select best KEM from allowed set.
     Returns (best_kem, details_dict) or (None, {}) if ML unavailable.
@@ -217,7 +367,15 @@ def select_best_kem_ml(model_bundle, signals, allowed_kems: list[str]) -> tuple[
     if not predictions:
         return None, {"reason": "no predictions available"}
     
-    scores, breakdown = score_predictions(predictions, signals.policy, signals.rtt_ms)
+    scores, breakdown = score_predictions(
+        predictions=predictions,
+        policy=signals.policy,
+        load1=signals.load1,
+        policy_cfg=policy_cfg,
+        supercop_priors=supercop_priors,
+        use_supercop_priors=use_supercop_priors,
+        weight_overrides=weight_overrides,
+    )
     
     if not scores:
         return None, {"reason": "no scores computed"}
@@ -229,6 +387,8 @@ def select_best_kem_ml(model_bundle, signals, allowed_kems: list[str]) -> tuple[
         "predictions": predictions,
         "scores": scores,
         "breakdown": breakdown,
+        "policy_weights": get_policy_weights(signals.policy, policy_cfg, overrides=weight_overrides),
+        "supercop_priors_enabled": bool(supercop_priors) and use_supercop_priors,
         "best_kem": best_kem,
         "best_score": scores[best_kem],
     }
@@ -315,7 +475,15 @@ def latest_rows_by_group(master_path: Path) -> dict[str, dict]:
             latest[g] = r
     return latest
 
-def pick_candidate(signals: Signals, latest: dict[str, dict], model_bundle=None) -> tuple[str, str, dict]:
+def pick_candidate(
+    signals: Signals,
+    latest: dict[str, dict],
+    model_bundle=None,
+    policy_cfg: dict | None = None,
+    supercop_priors: dict | None = None,
+    use_supercop_priors: bool = False,
+    weight_overrides: dict | None = None,
+) -> tuple[str, str, dict]:
     """
     Cost-based KEM selection with ML prediction and security floor enforcement.
 
@@ -334,7 +502,15 @@ def pick_candidate(signals: Signals, latest: dict[str, dict], model_bundle=None)
     # 1) Try ML-based cost prediction
     # -----------------------------
     if model_bundle is not None:
-        best_kem, ml_details = select_best_kem_ml(model_bundle, signals, allowed_kems)
+        best_kem, ml_details = select_best_kem_ml(
+            model_bundle=model_bundle,
+            signals=signals,
+            allowed_kems=allowed_kems,
+            policy_cfg=policy_cfg or DEFAULT_POLICY_CONFIG,
+            supercop_priors=supercop_priors or {},
+            use_supercop_priors=use_supercop_priors,
+            weight_overrides=weight_overrides,
+        )
         
         if best_kem:
             chosen_group = kem_to_group(best_kem, signals.policy)
@@ -389,6 +565,51 @@ def infer_mode_from_group(group: str) -> str:
         return "pqc"
     return "hybrid"
 
+
+def run_self_test(policy_cfg: dict) -> int:
+    """Light sanity checks for SUPERCOP-tuned scoring behavior."""
+    fake_predictions = {
+        "mlkem768": {"duration_ms": 12.0, "bytes": 9800.0},
+        "mlkem1024": {"duration_ms": 12.0, "bytes": 9800.0},
+    }
+    fake_priors = {
+        "kems": {
+            "mlkem768": {"cycles_multiplier_q50": 1.0},
+            "mlkem1024": {"cycles_multiplier_q50": 1.6},
+        }
+    }
+
+    allowed_l3 = get_allowed_kems("l3")
+    preds_l3 = {k: v for k, v in fake_predictions.items() if k in allowed_l3}
+
+    # Case A: balanced + high load should favor lower compute cost in same floor.
+    s_bal, _ = score_predictions(
+        predictions=preds_l3,
+        policy="balanced",
+        load1=8.0,
+        policy_cfg=policy_cfg,
+        supercop_priors=fake_priors,
+        use_supercop_priors=True,
+    )
+    best_balanced = min(s_bal, key=s_bal.get)
+    assert best_balanced == "mlkem768", "Expected balanced/high-load to favor mlkem768"
+
+    # Case B: security policy should still prefer stronger security inside floor.
+    s_sec, _ = score_predictions(
+        predictions=preds_l3,
+        policy="security",
+        load1=8.0,
+        policy_cfg=policy_cfg,
+        supercop_priors=fake_priors,
+        use_supercop_priors=True,
+    )
+    best_security = min(s_sec, key=s_sec.get)
+    assert best_security == "mlkem1024", "Expected security policy to favor mlkem1024"
+    assert best_security in allowed_l3, "Security floor violated in self-test"
+
+    print("Self-test OK: balanced@high-load favors mlkem768, security favors mlkem1024, floor respected.")
+    return 0
+
 def main():
     ap = argparse.ArgumentParser(
         description="Adaptive TLS KEM selector with ML-based cost prediction"
@@ -408,7 +629,44 @@ def main():
                     help="Disable ML prediction, use rule-based only")
     ap.add_argument("--json", action="store_true",
                     help="Output decision as JSON (for scripting)")
+    ap.add_argument("--policy-config", default=str(DEFAULT_POLICY_CONFIG_PATH),
+                    help="JSON policy config with per-policy weights")
+    ap.add_argument("--supercop-priors-path", default=str(DEFAULT_SUPERCOP_PRIORS_PATH),
+                    help="Path to SUPERCOP prior JSON")
+    priors_group = ap.add_mutually_exclusive_group()
+    priors_group.add_argument("--use-supercop-priors", dest="use_supercop_priors", action="store_true",
+                              help="Force enabling SUPERCOP compute priors")
+    priors_group.add_argument("--no-supercop-priors", dest="use_supercop_priors", action="store_false",
+                              help="Disable SUPERCOP compute priors")
+    ap.set_defaults(use_supercop_priors=None)
+    ap.add_argument("--w-duration", type=float, default=None,
+                    help="Optional override for duration weight")
+    ap.add_argument("--w-bytes", type=float, default=None,
+                    help="Optional override for bytes weight")
+    ap.add_argument("--w-compute", type=float, default=None,
+                    help="Optional override for compute weight")
+    ap.add_argument("--w-security", type=float, default=None,
+                    help="Optional override for security-penalty weight")
+    ap.add_argument("--self-test", action="store_true",
+                    help="Run sanity checks for SUPERCOP-tuned scoring and exit")
     args = ap.parse_args()
+
+    policy_cfg = load_policy_config(Path(args.policy_config).expanduser())
+    if args.self_test:
+        raise SystemExit(run_self_test(policy_cfg))
+
+    supercop_priors = load_supercop_priors_cached(str(Path(args.supercop_priors_path).expanduser()))
+    if args.use_supercop_priors is None:
+        use_supercop_priors = True
+    else:
+        use_supercop_priors = bool(args.use_supercop_priors)
+
+    weight_overrides = {
+        "w_duration": args.w_duration,
+        "w_bytes": args.w_bytes,
+        "w_compute": args.w_compute,
+        "w_security": args.w_security,
+    }
 
     # Gather runtime signals
     load1 = read_load1()
@@ -436,7 +694,15 @@ def main():
     )
 
     # Make selection
-    chosen, reason, ml_details = pick_candidate(signals, latest, model_bundle)
+    chosen, reason, ml_details = pick_candidate(
+        signals,
+        latest,
+        model_bundle,
+        policy_cfg=policy_cfg,
+        supercop_priors=supercop_priors,
+        use_supercop_priors=use_supercop_priors,
+        weight_overrides=weight_overrides,
+    )
     mode = infer_mode_from_group(chosen)
     allowed_kems = get_allowed_kems(args.security_mode)
 
@@ -453,6 +719,7 @@ def main():
             "jitter_ms": signals.jitter_ms,
             "net_class": signals.net_class,
             "ml_enabled": model_bundle is not None,
+            "supercop_priors_enabled": bool(supercop_priors) and use_supercop_priors,
             "ml_details": ml_details,
             "reason": reason,
         }
@@ -469,6 +736,7 @@ def main():
         print(f"  Jitter          : {f'{signals.jitter_ms:.1f} ms' if signals.jitter_ms else 'N/A'}")
         print(f"  Net Class       : {signals.net_class}")
         print(f"  ML Enabled      : {model_bundle is not None}")
+        print(f"  SUPERCOP Priors : {bool(supercop_priors) and use_supercop_priors}")
         print("-" * 60)
         print(f"  CHOSEN GROUP    : {chosen}")
         print(f"  Mode            : {mode}")
@@ -487,9 +755,11 @@ def main():
                       f"bytes={bd.get('bytes', pred['bytes']):.0f}")
                 if bd:
                     print(f"      Score components:")
-                    print(f"        duration_cost  = {bd.get('duration_cost', 0):.4f} (w={bd.get('weights', '').split(',')[0].split('=')[1] if bd.get('weights') else '?'})")
-                    print(f"        bytes_cost     = {bd.get('bytes_cost', 0):.4f}")
-                    print(f"        security_pen   = {bd.get('security_penalty', 0):.4f} (level={bd.get('security_level', '?')})")
+                    w = bd.get("weights", {})
+                    print(f"        duration_cost  = {bd.get('duration_cost', 0):.4f} (w={w.get('w_duration', '?')})")
+                    print(f"        bytes_cost     = {bd.get('bytes_cost', 0):.4f} (w={w.get('w_bytes', '?')})")
+                    print(f"        compute_cost   = {bd.get('compute_cost', 0):.4f} (mult={bd.get('compute_multiplier_q50', 1.0):.4f}, w_eff={w.get('w_compute_effective', '?')}, load_factor={w.get('load_factor', '?')})")
+                    print(f"        security_pen   = {bd.get('security_penalty', 0):.4f} (level={bd.get('security_level', '?')}, w={w.get('w_security', '?')})")
                     print(f"        TOTAL SCORE    = {score:.4f}{marker}")
                 print()
         else:
